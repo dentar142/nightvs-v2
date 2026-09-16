@@ -1,0 +1,14 @@
+*.o
+*.engine
+*.onnx
+*.pt
+*.pth
+*.mp4
+*.avi
+*.log
+*.pid
+*.tar.gz
+nightvs_v2
+.env
+.env.*
+__pycache__/

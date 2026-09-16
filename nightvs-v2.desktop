@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NightVS v2
+Comment=Hikvision-replica low-light pipeline + Zero-DCE on NVMM (fullscreen)
+Exec=/home/nx/nightvs_v2_cpp/start_nightvs_v2.sh
+Terminal=false
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=8
