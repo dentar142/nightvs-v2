@@ -33,6 +33,12 @@
 #include <string>
 #include <sstream>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/videodev2.h>
+#include <glob.h>
+#include <numeric>
+#include <limits>
 #include <pthread.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
@@ -117,7 +123,6 @@ static volatile float s_temp_gpu_c   = 0.0f;
 static volatile float s_power_mw     = 0.0f;   // VDD_IN total board
 
 static const char* ENGINE = "/home/nx/nightvs/zero_dce.engine";
-static const char* CAM    = "/dev/video0";
 static const char* DEMO_FILE = "/home/nx/nightvs_v2_cpp/input_2k45.mp4";
 
 static volatile bool g_run = true;
@@ -375,9 +380,21 @@ static void* force_fullscreen_thread(void* arg) {
     }
     XFlush(d);
 
-    XCloseDisplay(d);
     fprintf(stderr, "fullscreen requested on 0x%lx (EWMH)\n",
             (unsigned long)w);
+    while (g_run) {
+        sleep(1);
+        XWindowAttributes root_attr = {};
+        if (XGetWindowAttributes(d, root, &root_attr) &&
+            (root_attr.width != sw || root_attr.height != sh)) {
+            sw = root_attr.width;
+            sh = root_attr.height;
+            XMoveResizeWindow(d, w, 0, 0, sw, sh);
+            send_state_msg(fs);
+            XFlush(d);
+        }
+    }
+    XCloseDisplay(d);
     return nullptr;
 }
 
@@ -548,7 +565,112 @@ static void rebuild_dark_lut(unsigned char* host256, unsigned char* d_lut, cudaS
 // When file_input is non-null, decode that file (hardware H.264) instead of
 // reading the live camera — used to feed a pre-recorded clip through the
 // pipeline when no camera is attached.
-static std::string build_camera_pipeline(const char* file_input) {
+struct CameraSource {
+    std::string path;
+    unsigned width, height, fps_num, fps_den;
+};
+
+// QUERYCAP must use per-node device_caps: metadata nodes share the device's
+// aggregate capabilities with its capture node. Discovery never starts a stream.
+static std::vector<CameraSource> find_cameras() {
+    std::vector<CameraSource> result;
+    glob_t nodes{};
+    if (glob("/dev/video*", 0, nullptr, &nodes) != 0) { globfree(&nodes); return result; }
+    for (size_t n = 0; n < nodes.gl_pathc; ++n) {
+        int fd = open(nodes.gl_pathv[n], O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) { fprintf(stderr, "Camera skip %s: open failed\n", nodes.gl_pathv[n]); continue; }
+        v4l2_capability cap{};
+        if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) { close(fd); continue; }
+        unsigned caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+        if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) {
+            fprintf(stderr, "Camera skip %s: non-capture/metadata caps=0x%08x\n", nodes.gl_pathv[n], caps);
+            close(fd); continue;
+        }
+        bool mjpg = false;
+        for (unsigned i = 0; ; ++i) {
+            v4l2_fmtdesc fmt{}; fmt.index = i; fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            if (ioctl(fd, VIDIOC_ENUM_FMT, &fmt) < 0) break;
+            if (fmt.pixelformat == V4L2_PIX_FMT_MJPEG) mjpg = true;
+        }
+        if (!mjpg) { fprintf(stderr, "Camera skip %s: no MJPG format\n", nodes.gl_pathv[n]); close(fd); continue; }
+        std::vector<std::pair<unsigned, unsigned>> sizes;
+        for (unsigned i = 0; ; ++i) {
+            v4l2_frmsizeenum size{}; size.index = i; size.pixel_format = V4L2_PIX_FMT_MJPEG;
+            if (ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &size) < 0) break;
+            if (size.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
+                if (size.discrete.width <= CAP_W && size.discrete.height <= CAP_H)
+                    sizes.emplace_back(size.discrete.width, size.discrete.height);
+            } else {
+                // TRY_FMT is read-only and validates a bounded stepwise candidate.
+                auto step = size.stepwise;
+                unsigned w = std::min<unsigned>(CAP_W, step.max_width);
+                unsigned h = std::min<unsigned>(CAP_H, step.max_height);
+                if (w >= step.min_width && h >= step.min_height) {
+                    w = step.min_width + (w - step.min_width) / std::max(1u, step.step_width) * std::max(1u, step.step_width);
+                    h = step.min_height + (h - step.min_height) / std::max(1u, step.step_height) * std::max(1u, step.step_height);
+                    v4l2_format fmt{}; fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                    fmt.fmt.pix.width = w; fmt.fmt.pix.height = h; fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+                    if (ioctl(fd, VIDIOC_TRY_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_MJPEG &&
+                        fmt.fmt.pix.width <= CAP_W && fmt.fmt.pix.height <= CAP_H)
+                        sizes.emplace_back(fmt.fmt.pix.width, fmt.fmt.pix.height);
+                }
+                break;
+            }
+        }
+        std::sort(sizes.begin(), sizes.end(), [](auto a, auto b) { return uint64_t(a.first)*a.second > uint64_t(b.first)*b.second; });
+        for (auto size : sizes) {
+            unsigned best_num = 0, best_den = 1;
+            for (unsigned i = 0; ; ++i) {
+                v4l2_frmivalenum interval{}; interval.index = i; interval.pixel_format = V4L2_PIX_FMT_MJPEG;
+                interval.width = size.first; interval.height = size.second;
+                if (ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &interval) < 0) break;
+                v4l2_fract value{};
+                if (interval.type == V4L2_FRMIVAL_TYPE_DISCRETE) value = interval.discrete;
+                else {
+                    value = interval.stepwise.max;
+                    auto range = interval.stepwise;
+                    if (range.min.numerator && range.min.denominator && range.max.numerator && range.max.denominator) {
+                        if (uint64_t(range.min.denominator) <= uint64_t(FPS)*range.min.numerator)
+                            value = range.min;
+                        else if (uint64_t(range.max.denominator) <= uint64_t(FPS)*range.max.numerator) {
+                            if (interval.type == V4L2_FRMIVAL_TYPE_CONTINUOUS) value = {1, FPS};
+                            else if (range.step.numerator && range.step.denominator) {
+                                // Exact rational ceil((1/FPS - min)/step).
+                                using Wide = __int128;
+                                Wide a = (Wide(range.min.denominator) - Wide(FPS)*range.min.numerator)*range.step.denominator;
+                                Wide b = Wide(FPS)*range.min.denominator*range.step.numerator;
+                                Wide count = (a+b-1)/b;
+                                Wide num = Wide(range.min.numerator)*range.step.denominator + count*range.step.numerator*range.min.denominator;
+                                Wide den = Wide(range.min.denominator)*range.step.denominator;
+                                if (num <= std::numeric_limits<uint64_t>::max() && den <= std::numeric_limits<uint64_t>::max()) {
+                                    uint64_t nn = uint64_t(num), dd = uint64_t(den), common = std::gcd(nn, dd);
+                                    nn /= common; dd /= common;
+                                    if (nn <= UINT32_MAX && dd <= UINT32_MAX && Wide(nn)*range.max.denominator <= Wide(range.max.numerator)*dd)
+                                        value = {unsigned(nn), unsigned(dd)};
+                                }
+                            }
+                        }
+                    }
+                }
+                if (value.numerator && value.denominator && uint64_t(value.denominator) <= uint64_t(FPS)*value.numerator &&
+                    uint64_t(value.denominator)*best_den > uint64_t(best_num)*value.numerator) {
+                    best_num = value.denominator; best_den = value.numerator;
+                }
+                if (interval.type != V4L2_FRMIVAL_TYPE_DISCRETE) break;
+            }
+            if (best_num) {
+                result.push_back({nodes.gl_pathv[n], size.first, size.second, best_num, best_den});
+                fprintf(stderr, "Camera candidate %s: MJPG %ux%u %u/%u fps caps=0x%08x\n", nodes.gl_pathv[n], size.first, size.second, best_num, best_den, caps);
+                break;
+            }
+        }
+        close(fd);
+    }
+    globfree(&nodes);
+    return result;
+}
+
+static std::string build_camera_pipeline(const char* file_input, const CameraSource* camera = nullptr) {
     std::ostringstream ss;
     if (file_input) {
         // sync=true preserves the recorded clip's timestamps during display;
@@ -561,24 +683,58 @@ static std::string build_camera_pipeline(const char* file_input) {
            << "nvv4l2decoder ! "
            << "nvvidconv ! video/x-raw(memory:NVMM),format=RGBA,width=" << IN_W
            << ",height=" << IN_H
-           << " ! appsink name=sink emit-signals=false sync=true max-buffers=4 drop=false";
+           << " ! appsink name=sink emit-signals=false enable-last-sample=false sync=true max-buffers=4 drop=false";
     } else {
-        ss << "v4l2src device=" << CAM << " io-mode=2 ! "
-           << "image/jpeg,width=" << CAP_W << ",height=" << CAP_H
-           << ",framerate=" << FPS << "/1 ! "
+        ss << "v4l2src device=" << camera->path << " io-mode=2 ! "
+           << "image/jpeg,width=" << camera->width << ",height=" << camera->height
+           << ",framerate=" << camera->fps_num << "/" << camera->fps_den << " ! "
            << "nvv4l2decoder mjpeg=1 ! "
            << "nvvidconv ! video/x-raw(memory:NVMM),format=RGBA,width=" << IN_W
            << ",height=" << IN_H
-           << " ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true";
+           << " ! appsink name=sink emit-signals=false enable-last-sample=false sync=false max-buffers=2 drop=true";
     }
     return ss.str();
 }
 
+static void close_capture(GstElement*& cp, GstElement*& sk) {
+    if (cp) gst_element_send_event(cp, gst_event_new_flush_start());
+    if (sk) gst_element_set_state(sk, GST_STATE_NULL);
+    if (cp) gst_element_set_state(cp, GST_STATE_NULL);
+    if (sk) gst_object_unref(sk);
+    if (cp) gst_object_unref(cp);
+    cp = nullptr; sk = nullptr;
+}
+
+// A first decoded frame proves more than format enumeration. Each compatible
+// node gets one bounded attempt; a busy/broken first node cannot starve others.
+static bool open_capture(const char* file, GstElement*& cp, GstElement*& sk, GstSample*& first) {
+    auto cameras = file ? std::vector<CameraSource>{{}} : find_cameras();
+    for (const auto& camera : cameras) {
+        auto pipeline = build_camera_pipeline(file, file ? nullptr : &camera);
+        GError* error = nullptr;
+        cp = gst_parse_launch(pipeline.c_str(), &error);
+        if (error) { fprintf(stderr, "Capture parse: %s\n", error->message); g_error_free(error); }
+        sk = cp ? gst_bin_get_by_name(GST_BIN(cp), "sink") : nullptr;
+        if (sk && gst_element_set_state(cp, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE)
+            first = gst_app_sink_try_pull_sample(GST_APP_SINK(sk), 3 * GST_SECOND);
+        if (first) { fprintf(stderr, "Capture pipeline: %s\n", pipeline.c_str()); return true; }
+        fprintf(stderr, "Capture unavailable: %s; trying next candidate\n", file ? file : camera.path.c_str());
+        close_capture(cp, sk);
+    }
+    return false;
+}
+
 // Usage: nightvs_v2 [input_file] [record_file] [fps]
-//   input_file  - decode this file instead of /dev/video0 (hardware H.264 decode)
+//   input_file  - decode this file instead of an automatically discovered camera
 //   record_file - encode the composited canvas to this mp4 instead of nv3dsink
 //   fps         - PTS spacing for record_file (default 45 if input_file given, else 30)
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--find-camera")) {
+        auto cameras = find_cameras();
+        if (cameras.empty()) return 1;
+        puts(cameras.front().path.c_str());
+        return 0;
+    }
     const char* input_file  = (argc > 1 && argv[1][0] != '\0') ? argv[1] : nullptr;
     const char* record_file = (argc > 2 && argv[2][0] != '\0') ? argv[2] : nullptr;
     int out_fps = (argc > 3) ? atoi(argv[3]) : (input_file ? 45 : FPS);
@@ -605,28 +761,43 @@ int main(int argc, char** argv) {
     g_dark_lut_dirty = false;
 
     // ── Capture pipeline ──
-    std::string pipeline = build_camera_pipeline(input_file);
     GError* err = nullptr;
-    GstElement* cp = gst_parse_launch(pipeline.c_str(), &err);
-    if (!cp) { fprintf(stderr, "cap parse failed: %s\n", err ? err->message : "?"); return 1; }
-    printf("Capture pipeline: %s\n", pipeline.c_str());
-    gst_element_set_state(cp, GST_STATE_PLAYING);
-    GstElement* sk = gst_bin_get_by_name(GST_BIN(cp), "sink");
+    GstElement* cp = nullptr;
+    GstElement* sk = nullptr;
+    GstSample* first_sample = nullptr;
+    if (!open_capture(input_file, cp, sk, first_sample)) { fprintf(stderr, "No working compatible capture source\n"); return 1; }
 
     cudaSetDevice(0);
     cudaStream_t strm; cudaStreamCreate(&strm);
 
     // ── Load TRT engine ──
     TLog tlog;
-    std::ifstream ef(ENGINE, std::ios::binary | std::ios::ate);
-    if (!ef) { fprintf(stderr, "Cannot open %s\n", ENGINE); return 1; }
+    const char* engine_file = std::getenv("NIGHTVS_ENGINE");
+    if (!engine_file || !engine_file[0]) engine_file = ENGINE;
+    std::ifstream ef(engine_file, std::ios::binary | std::ios::ate);
+    if (!ef) { fprintf(stderr, "Cannot open %s\n", engine_file); return 1; }
     size_t esz = (size_t)ef.tellg(); ef.seekg(0);
     std::vector<char> ed(esz); ef.read(ed.data(), esz);
     auto* rt   = nvinfer1::createInferRuntime(tlog);
     auto* eng  = rt->deserializeCudaEngine(ed.data(), esz);
+    if (!eng) { fprintf(stderr, "TensorRT engine incompatible or corrupt\n"); return 1; }
     auto* tctx = eng->createExecutionContext();
-    tctx->setBindingDimensions(0, nvinfer1::Dims4(1, 3, WORK_H, WORK_W));
-    printf("TRT engine loaded.\n");
+    if (!tctx) { fprintf(stderr, "Cannot create TensorRT execution context\n"); return 1; }
+    if (eng->getNbBindings() != 2 || !eng->bindingIsInput(0) || eng->bindingIsInput(1) ||
+        eng->getBindingDataType(0) != nvinfer1::DataType::kFLOAT ||
+        eng->getBindingDataType(1) != nvinfer1::DataType::kFLOAT ||
+        !tctx->setBindingDimensions(0, nvinfer1::Dims4(1, 3, WORK_H, WORK_W))) {
+        fprintf(stderr, "TensorRT binding contract mismatch (need FP32 RGB 1x3x180x320)\n");
+        return 1;
+    }
+    for (int binding = 0; binding < 2; ++binding) {
+        auto shape = tctx->getBindingDimensions(binding);
+        if (shape.nbDims != 4 || shape.d[0] != 1 || shape.d[1] != 3 ||
+            shape.d[2] != WORK_H || shape.d[3] != WORK_W) {
+            fprintf(stderr, "TensorRT output/input shape mismatch\n"); return 1;
+        }
+    }
+    printf("TRT engine loaded: %s\n", engine_file);
 
     // ── TRT buffers ──
     size_t tsz = (size_t)3 * WORK_H * WORK_W * sizeof(float);
@@ -742,12 +913,10 @@ int main(int argc, char** argv) {
     // Mutter on this JetPack release.
     pthread_t kb_tid, ts_tid, fs_tid;
     pthread_create(&kb_tid, nullptr, keyboard_thread, nullptr);
-    pthread_detach(kb_tid);
     pthread_create(&ts_tid, nullptr, tegrastats_thread, nullptr);
     pthread_detach(ts_tid);
     if (!record_file) {
         pthread_create(&fs_tid, nullptr, force_fullscreen_thread, nullptr);
-        pthread_detach(fs_tid);
     }
 
     // ── NVMM input EGL cache ──
@@ -797,13 +966,20 @@ int main(int argc, char** argv) {
     bool active_demo = g_active_demo;
 
     auto switch_capture = [&](bool use_demo) -> bool {
+        if (!use_demo && find_cameras().empty()) {
+            fprintf(stderr, "No compatible camera; preserving current input\n");
+            return true;
+        }
         // The Jetson decoder has limited hardware instances.  Fully release
         // the old decoder before starting the next source, otherwise a
         // demo-to-camera switch can wait indefinitely for decoder resources.
         cudaStreamSynchronize(strm);
+        if (first_sample) { gst_sample_unref(first_sample); first_sample = nullptr; }
         if (prev_sam) { gst_sample_unref(prev_sam); prev_sam = nullptr; }
         for (auto& kv : egl_cache) cuGraphicsUnregisterResource(kv.second.resource);
         egl_cache.clear();
+        gst_element_send_event(cp, gst_event_new_flush_start());
+        gst_element_set_state(sk, GST_STATE_NULL);
         gst_element_set_state(cp, GST_STATE_NULL);
         gst_object_unref(sk);
         gst_object_unref(cp);
@@ -811,56 +987,65 @@ int main(int argc, char** argv) {
         sk = nullptr;
 
         const char* next_input = use_demo ? DEMO_FILE : nullptr;
-        std::string next_pipeline = build_camera_pipeline(next_input);
-        GError* next_err = nullptr;
-        GstElement* next_cp = gst_parse_launch(next_pipeline.c_str(), &next_err);
-        if (!next_cp) {
-            fprintf(stderr, "input switch parse failed: %s\n",
-                    next_err ? next_err->message : "?");
-            if (next_err) g_error_free(next_err);
-            g_run = false;
-            return false;
+        if (!open_capture(next_input, cp, sk, first_sample)) {
+            // Failed camera attempts must not turn a working demo into a null
+            // source. Restore it after fully releasing the failed decoder.
+            if (!use_demo && active_demo && open_capture(DEMO_FILE, cp, sk, first_sample)) {
+                fprintf(stderr, "Camera unavailable; restored DEMO LOOP\n");
+                return true;
+            }
+            g_run = false; return false;
         }
-        GstElement* next_sk = gst_bin_get_by_name(GST_BIN(next_cp), "sink");
-        GstStateChangeReturn state_ret = gst_element_set_state(next_cp, GST_STATE_PLAYING);
-        if (!next_sk || state_ret == GST_STATE_CHANGE_FAILURE) {
-            fprintf(stderr, "input switch failed: %s\n", use_demo ? "demo" : "camera");
-            if (next_sk) gst_object_unref(next_sk);
-            gst_element_set_state(next_cp, GST_STATE_NULL);
-            gst_object_unref(next_cp);
-            g_run = false;
-            return false;
-        }
-
-        cp = next_cp;
-        sk = next_sk;
         active_demo = use_demo;
         g_active_demo = use_demo;
         g_dark_lut_dirty = true;
-        fprintf(stderr, "INPUT switched to %s\nPipeline: %s\n",
-                use_demo ? "DEMO LOOP" : "CAMERA", next_pipeline.c_str());
+        fprintf(stderr, "INPUT switched to %s\n", use_demo ? "DEMO LOOP" : "CAMERA");
         return true;
     };
 
+    int exit_code = 0;
+    auto last_capture = now();
     while (g_run) {
         int request = g_input_request;
         if (request >= 0) {
             g_input_request = -1;
             bool want_demo = (request == 1);
-            if (want_demo != active_demo) switch_capture(want_demo);
+            if (want_demo != active_demo) {
+                if (!switch_capture(want_demo)) { exit_code = 1; break; }
+                last_capture = now();
+            }
         }
 
         auto tp0 = now();
-        GstSample* sam = gst_app_sink_try_pull_sample(GST_APP_SINK(sk), GST_SECOND / 10);
+        GstSample* sam = first_sample ? first_sample : gst_app_sink_try_pull_sample(GST_APP_SINK(sk), GST_SECOND / 10);
+        first_sample = nullptr;
         if (!sam) {
+            GstBus* capture_bus = gst_element_get_bus(cp);
+            GstMessage* failure = gst_bus_pop_filtered(capture_bus, GST_MESSAGE_ERROR);
+            gst_object_unref(capture_bus);
+            if (failure) {
+                GError* capture_error = nullptr; gchar* debug = nullptr;
+                gst_message_parse_error(failure, &capture_error, &debug);
+                fprintf(stderr, "capture error: %s\n", capture_error->message);
+                g_error_free(capture_error); g_free(debug); gst_message_unref(failure);
+                exit_code = 1;
+                break;
+            }
             // Rewind the built-in demonstration clip at EOS.  A transient
             // camera timeout is non-fatal and simply retries on the next loop.
             if (active_demo && gst_app_sink_is_eos(GST_APP_SINK(sk))) {
                 gst_element_seek_simple(cp, GST_FORMAT_TIME,
                     (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), 0);
             }
+            if (!active_demo &&
+                std::chrono::duration<double>(now() - last_capture).count() > 15.0) {
+                fprintf(stderr, "camera stalled for 15s; requesting supervised recovery\n");
+                exit_code = 1;
+                break;
+            }
             continue;
         }
+        last_capture = now();
         int sp = 0;
         const unsigned char* src = map_nvmm(sam, &sp);
         if (!src) { gst_sample_unref(sam); continue; }
@@ -1209,6 +1394,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_run = false;
+    pthread_join(kb_tid, nullptr);
+    if (!record_file) pthread_join(fs_tid, nullptr);
     cudaStreamSynchronize(strm);
     double el = std::chrono::duration<double>(now() - t0).count();
     printf("\nDone: %d frames in %.1fs = %.1f fps\n", frame_idx, el, el > 0 ? frame_idx / el : 0.0);
@@ -1237,15 +1425,24 @@ int main(int argc, char** argv) {
     }
 
     // ── Cleanup ──
+    // Release sink-owned wrapped output buffers before destroying surfaces.
+    // Otherwise nv3dsink/encoder can still reference them during shutdown.
+    gst_element_set_state(dp, GST_STATE_NULL);
+    if (first_sample) { gst_sample_unref(first_sample); first_sample = nullptr; }
     if (prev_sam) gst_sample_unref(prev_sam);
     for (auto& kv : egl_cache) cuGraphicsUnregisterResource(kv.second.resource);
     for (int i = 0; i < NBUF; i++) {
         cuGraphicsUnregisterResource(out_res[i]);
         NvBufSurfaceDestroy(out_surf[i]);
     }
+    if (cp) {
+        // Wake a converter blocked on its pool before NULL activation waits
+        // for the streaming lock (JetPack 5 nvvidconv + bounded appsink).
+        gst_element_send_event(cp, gst_event_new_flush_start());
+        if (sk) gst_element_set_state(sk, GST_STATE_NULL);
+        gst_element_set_state(cp, GST_STATE_NULL);
+    }
     eglTerminate(egl_dpy);
-    gst_element_set_state(dp, GST_STATE_NULL);
-    if (cp) gst_element_set_state(cp, GST_STATE_NULL);
     if (sk) gst_object_unref(sk);
     gst_object_unref(sr);
     gst_object_unref(dp);
@@ -1257,5 +1454,5 @@ int main(int argc, char** argv) {
     cudaFree(d_ti); cudaFree(d_to);
     cudaStreamDestroy(strm);
     tctx->destroy(); eng->destroy(); rt->destroy();
-    return 0;
+    return exit_code;
 }

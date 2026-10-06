@@ -1,0 +1,2 @@
+# Only this HBVCAM revision's unused audio interfaces; keep UVC enabled.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="1bcf", ATTRS{idProduct}=="2d50", ATTRS{bcdDevice}=="0678", ATTR{bInterfaceClass}=="01", ATTR{authorized}="0"
