@@ -10,6 +10,7 @@
 // Forked from /home/nx/nightvs/cudabranch/display_v9_hybrid.cpp — kept the NVMM
 // zero-copy + EGL Interop + TRT plumbing, replaced the enhancement logic.
 
+#include "output_fps.h"
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -737,7 +738,11 @@ int main(int argc, char** argv) {
     }
     const char* input_file  = (argc > 1 && argv[1][0] != '\0') ? argv[1] : nullptr;
     const char* record_file = (argc > 2 && argv[2][0] != '\0') ? argv[2] : nullptr;
-    int out_fps = (argc > 3) ? atoi(argv[3]) : (input_file ? 45 : FPS);
+    int out_fps = input_file ? 45 : FPS;
+    if (argc > 3 && !parse_output_fps(argv[3], out_fps)) {
+        fprintf(stderr, "Invalid fps: expected an integer from 1 to 1000000000\n");
+        return 1;
+    }
     g_active_demo = (input_file != nullptr);
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
